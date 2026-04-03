@@ -458,6 +458,67 @@ test_mem_ld_bench( fd_runtime_t *        runtime,
   fd_sha256_delete( fd_sha256_leave( sha ) );
 }
 
+
+static void
+test_instr_decode_bench( void ) {
+  ulong const N = 1UL << 20;
+  ulong * instrs = (ulong *)malloc( sizeof(ulong) * N );
+  FD_TEST( instrs );
+
+  fd_rng_t _rng[1];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 42U, 0UL ) );
+  for( ulong i = 0; i < N; i++ ) {
+    instrs[i] = fd_rng_ulong( rng );
+  }
+
+  volatile ulong sink = 0;
+
+  /* Scalar decode — compiler barrier prevents auto-vectorization to
+     match real interpreter behavior where one instruction is decoded
+     per dispatch cycle. */
+  {
+    ulong acc = 0;
+    long dt = -fd_log_wallclock();
+    for( ulong i = 0; i < N; i++ ) {
+      ulong instr = instrs[i];
+      ulong opcode = fd_vm_instr_opcode( instr );
+      ulong dst    = fd_vm_instr_dst( instr );
+      ulong src    = fd_vm_instr_src( instr );
+      ulong off    = fd_vm_instr_offset( instr );
+      uint  imm    = fd_vm_instr_imm( instr );
+      acc += opcode + dst + src + off + (ulong)imm;
+      __asm__ volatile( "" ::: "memory" );
+    }
+    dt += fd_log_wallclock();
+    sink += acc;
+    FD_LOG_NOTICE(( "%-25s %11li ns (%.1f ns/instr, %lu instrs)",
+      "decode_scalar", dt, (double)dt / (double)N, N ));
+  }
+
+#if FD_HAS_X86 && defined(__BMI2__)
+  /* PEXT decode — same compiler barrier */
+  {
+    ulong acc = 0;
+    long dt = -fd_log_wallclock();
+    for( ulong i = 0; i < N; i++ ) {
+      ulong opcode, dst, src, off;
+      uint  imm;
+      fd_vm_instr_decode_pext( instrs[i], &opcode, &dst, &src, &off, &imm );
+      acc += opcode + dst + src + off + (ulong)imm;
+      __asm__ volatile( "" ::: "memory" );
+    }
+    dt += fd_log_wallclock();
+    sink += acc;
+    FD_LOG_NOTICE(( "%-25s %11li ns (%.1f ns/instr, %lu instrs)",
+      "decode_pext", dt, (double)dt / (double)N, N ));
+  }
+#endif
+
+  (void)sink;
+  free( instrs );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 static fd_sbpf_syscalls_t _syscalls[ FD_SBPF_SYSCALLS_SLOT_CNT ];
 
 int
@@ -1932,6 +1993,8 @@ main( int     argc,
   test_0cu_exit( runtime );
 
   test_mem_ld_bench( runtime, syscalls );
+
+  test_instr_decode_bench();
 
   free( text );
 

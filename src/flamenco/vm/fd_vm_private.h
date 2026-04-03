@@ -651,6 +651,33 @@ static inline void fd_vm_mem_st_8( ulong haddr,
   memcpy( (void *)haddr, &val, sizeof(ulong) );
 }
 
+
+/* BMI2 PEXT instruction decode ********************************************
+
+   fd_vm_instr_decode_pext decodes a single SBPF instruction word using
+   BMI2 PEXT to extract dst and src in a single operation.  This avoids
+   two separate shift+mask sequences.  Requires BMI2 (Haswell+). */
+
+#if FD_HAS_X86 && defined(__BMI2__)
+#include <immintrin.h>
+
+static inline void
+fd_vm_instr_decode_pext( ulong   instr,
+                         ulong * p_opcode,
+                         ulong * p_dst,
+                         ulong * p_src,
+                         ulong * p_offset,
+                         uint  * p_imm ) {
+  *p_opcode = instr & 0xFFUL;
+  ulong dst_src = _pext_u64( instr, 0x000000000000FF00ULL );
+  *p_dst    = dst_src & 0xFUL;
+  *p_src    = dst_src >> 4;
+  *p_offset = (ulong)(long)(short)(ushort)(instr >> 16);
+  *p_imm    = (uint)(instr >> 32);
+}
+
+#endif /* FD_HAS_X86 && __BMI2__ */
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_vm_fd_vm_private_h */

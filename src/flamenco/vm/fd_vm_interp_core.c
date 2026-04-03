@@ -92,6 +92,15 @@
 #define FD_RUST_LONG_WRAPPING_SHR( a, b ) ((a) >> ( (b) & ( 63 ) ))
 
 
+# if FD_HAS_X86 && defined(__BMI2__)
+# define FD_VM_INTERP_INSTR_EXEC                                                                 \
+  if( FD_UNLIKELY( pc>=text_cnt ) ) goto sigtext; /* Note: untaken branches don't consume BTB */ \
+  instr   = text[ pc ];                  /* Guaranteed in-bounds */                              \
+  fd_vm_instr_decode_pext( instr, &opcode, &dst, &src, &offset, &imm );                          \
+  reg_dst = reg[ dst ];                  /* Guaranteed in-bounds */                              \
+  reg_src = reg[ src ];                  /* Guaranteed in-bounds */                              \
+  goto *version_interp_jump_table[ opcode ]      /* Guaranteed in-bounds */
+# else
 # define FD_VM_INTERP_INSTR_EXEC                                                                 \
   if( FD_UNLIKELY( pc>=text_cnt ) ) goto sigtext; /* Note: untaken branches don't consume BTB */ \
   instr   = text[ pc ];                  /* Guaranteed in-bounds */                              \
@@ -103,6 +112,7 @@
   reg_dst = reg[ dst ];                  /* Guaranteed in-bounds */                              \
   reg_src = reg[ src ];                  /* Guaranteed in-bounds */                              \
   goto *version_interp_jump_table[ opcode ]      /* Guaranteed in-bounds */
+# endif
 
 /* FD_VM_INTERP_SYSCALL_EXEC
    (macro to handle the logic of 0x85 pre- and post- SIMD-0178: static syscalls)
