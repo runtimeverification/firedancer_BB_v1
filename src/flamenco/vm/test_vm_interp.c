@@ -459,6 +459,63 @@ test_mem_ld_bench( fd_runtime_t *        runtime,
 }
 
 
+
+static void
+test_branch_bench( fd_runtime_t *       runtime,
+                   fd_sbpf_syscalls_t * syscalls ) {
+  fd_sha256_t _sha[1];
+  fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+
+  fd_exec_instr_ctx_t instr_ctx[1];
+  fd_bank_t           bank[1];
+  fd_txn_out_t        txn_out[1];
+  test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
+
+  /* Branch-heavy program: tight loop of JNE (taken) + ADD.
+     Pattern: add64_imm r0, 1 ; jne r0, LIMIT.
+     Every 2 instructions hits BRANCH_BEGIN/BRANCH_END. */
+
+  ulong loop_iters = 1UL << 20;
+  ulong text_cnt = 2UL + 1UL; /* add + jne + exit */
+  ulong * text = (ulong *)malloc( sizeof(ulong) * text_cnt );
+  FD_TEST( text );
+
+  text[0] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0, 0, 0, 1 );
+  text[1] = fd_vm_instr( FD_SBPF_OP_JNE_IMM, 0, 0, (short)(-2), (uint)loop_iters );
+  text[2] = fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+
+  fd_vm_t _vm[1];
+  fd_vm_t * vm = fd_vm_join( fd_vm_new( _vm ) );
+  FD_TEST( vm );
+
+  int vm_ok = !!fd_vm_init(
+      vm, instr_ctx, FD_VM_HEAP_DEFAULT, 4UL * loop_iters,
+      (uchar *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
+      0UL, NULL, FD_SBPF_V0, syscalls, NULL, sha,
+      NULL, 0UL, NULL, 0,
+      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, account_data_direct_mapping ),
+      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, syscall_parameter_address_restrictions ),
+      FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, virtual_address_space_adjustments ),
+      0, 0UL );
+  FD_TEST( vm_ok );
+  vm->pc = vm->entry_pc; vm->ic = 0UL; vm->cu = vm->entry_cu;
+  vm->frame_cnt = 0UL; vm->heap_sz = 0UL;
+  fd_vm_mem_cfg( vm );
+  FD_TEST( fd_vm_validate( vm )==FD_VM_SUCCESS );
+
+  long dt = -fd_log_wallclock();
+  int err = fd_vm_exec( vm );
+  dt += fd_log_wallclock();
+
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_LOG_NOTICE(( "%-20s %11li ns (%.1f ns/branch, %lu branches)",
+    "branch_bench", dt, (double)dt / (double)loop_iters, loop_iters ));
+
+  free( text );
+  fd_vm_delete( fd_vm_leave( vm ) );
+  fd_sha256_delete( fd_sha256_leave( sha ) );
+}
+
 static void
 test_instr_decode_bench( void ) {
   ulong const N = 1UL << 20;
@@ -1993,6 +2050,7 @@ main( int     argc,
   test_0cu_exit( runtime );
 
   test_mem_ld_bench( runtime, syscalls );
+  test_branch_bench( runtime, syscalls );
 
   test_instr_decode_bench();
 
