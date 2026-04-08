@@ -182,6 +182,16 @@ fd_vote_stakes_root_update_meta( fd_vote_stakes_t *  vote_stakes,
                                  uchar               commission_t_2,
                                  ulong               epoch );
 
+/* fd_vote_stakes_root_promote_t2_to_t1 copies T-2 fields (stake_t_2,
+   node_account_t_2, commission_t_2) to the T-1 fields (stake_t_1,
+   node_account_t_1, commission_t_1) for every element on the root fork.
+   This is used when a snapshot has no epoch E+1 epoch_stakes entry, so
+   the T-2 data must also serve as T-1 for the next epoch's leader
+   schedule. */
+
+void
+fd_vote_stakes_root_promote_t2_to_t1( fd_vote_stakes_t * vote_stakes );
+
 /* fd_vote_stakes_insert inserts a new vote account stake into a given
    fork.  If the element already exists on a different fork, then the
    reference is incremented in the index and the fork will now have an

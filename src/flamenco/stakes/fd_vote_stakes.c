@@ -157,7 +157,25 @@ fd_vote_stakes_root_insert_key( fd_vote_stakes_t *  vote_stakes,
   index_map_t *       index_map       = get_index_map( vote_stakes );
   index_map_multi_t * index_map_multi = get_index_map_multi( vote_stakes );
 
-  index_ele_t * ele     = index_pool_ele_acquire( index_pool );
+  /* If an element already exists for this pubkey (e.g. created by a
+     prior root_update_meta call for T-2), update it in place rather
+     than creating a duplicate.  Since stake_t_1, node_account_t_1,
+     commission_t_1, and epoch are part of the index_key used by
+     index_map, we must remove and reinsert to maintain hash integrity. */
+  index_ele_t * ele = index_map_multi_ele_query( index_map_multi, pubkey, NULL, index_pool );
+  if( FD_UNLIKELY( ele ) ) {
+    FD_TEST( index_map_ele_remove( index_map, &ele->index_key, NULL, index_pool ) );
+    ele->stake_t_1        = (stake_t_1 & 0x7FFFFFFFFFFFFFFFUL);
+    ele->commission_t_1   = commission_t_1;
+    ele->node_account_t_1 = *node_account_t_1;
+    ele->epoch            = epoch % 2;
+    ele->exists_t_1       = 1;
+    FD_TEST( index_map_ele_insert( index_map, ele, index_pool ) );
+    fd_rwlock_unwrite( &vote_stakes->lock );
+    return;
+  }
+
+  ele                   = index_pool_ele_acquire( index_pool );
   ele->pubkey           = *pubkey;
   ele->refcnt           = 1;
   ele->stake_t_1        = (stake_t_1 & 0x7FFFFFFFFFFFFFFFUL);
@@ -223,6 +241,37 @@ fd_vote_stakes_root_update_meta( fd_vote_stakes_t *  vote_stakes,
   ele->commission_t_2   = commission_t_2;
   ele->node_account_t_2 = *node_account_t_2;
   ele->stake_t_2        = stake_t_2;
+
+  fd_rwlock_unwrite( &vote_stakes->lock );
+}
+
+void
+fd_vote_stakes_root_promote_t2_to_t1( fd_vote_stakes_t * vote_stakes ) {
+  fd_rwlock_write( &vote_stakes->lock );
+
+  index_ele_t * index_pool = get_index_pool( vote_stakes );
+  index_map_t * index_map  = get_index_map( vote_stakes );
+
+  stake_t *      stakes_pool = get_stakes_pool( vote_stakes, vote_stakes->root_idx );
+  stakes_map_t * stakes_map  = get_stakes_map( vote_stakes, vote_stakes->root_idx );
+
+  for( stakes_map_iter_t iter = stakes_map_iter_init( stakes_map, stakes_pool );
+       !stakes_map_iter_done( iter, stakes_map, stakes_pool );
+       iter = stakes_map_iter_next( iter, stakes_map, stakes_pool ) ) {
+    stake_t *     stake = stakes_map_iter_ele( iter, stakes_map, stakes_pool );
+    index_ele_t * ele   = index_pool_ele( index_pool, stake->idx );
+
+    /* Remove from index_map before mutating key fields */
+    FD_TEST( index_map_ele_remove( index_map, &ele->index_key, NULL, index_pool ) );
+
+    ele->stake_t_1        = ele->stake_t_2 & 0x7FFFFFFFFFFFFFFFUL;
+    ele->commission_t_1   = (ulong)ele->commission_t_2;
+    ele->node_account_t_1 = ele->node_account_t_2;
+    ele->exists_t_1       = 1;
+
+    /* Reinsert with updated key */
+    FD_TEST( index_map_ele_insert( index_map, ele, index_pool ) );
+  }
 
   fd_rwlock_unwrite( &vote_stakes->lock );
 }
