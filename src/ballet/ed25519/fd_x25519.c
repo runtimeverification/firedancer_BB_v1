@@ -27,6 +27,10 @@ fd_x25519_is_zero_const_time( uchar const point[ 32 ] ) {
   return is_zero;
 }
 
+#ifdef FD_HAS_S2NBIGNUM
+#include "fd_x25519_s2n.c"
+#else
+
 #if !FD_HAS_AVX512
 
 static inline void FD_FN_SENSITIVE
@@ -309,3 +313,5 @@ fd_x25519_exchange( uchar       shared_secret   [ 32 ],
 
   return shared_secret;
 }
+
+#endif /* FD_HAS_S2NBIGNUM */
