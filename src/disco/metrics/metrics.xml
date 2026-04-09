@@ -864,23 +864,6 @@ metric introduced.
   <counter name="BanksFull" summary="Times where banks are full and a FEC set can't be processed" />
   <counter name="StorageRootBehind" summary="Times where the storage root is behind the consensus root and can't be advanced" />
 
-  <counter name="AccdbCreated" summary="Number of account database records created" />
-  <counter name="AccdbReverted" summary="Number of account database records reverted" />
-  <counter name="AccdbRooted" summary="Number of account database entries rooted" />
-  <counter name="AccdbRootedBytes" summary="Number of bytes in account database entries rooted (including overhead)" />
-  <counter name="AccdbGcRoot" summary="Number of account database entries garbage collected" />
-  <counter name="AccdbReclaimed" summary="Number of account database entries reclaimed (deletion rooted)" />
-
-  <histogram name="RootSlotDurationSeconds" min="0.0005" max="1.0" converter="seconds">
-    <summary>Time in seconds spent updating the rooted account store (one sample per block)</summary>
-  </histogram>
-
-  <histogram name="RootAccountDurationSeconds" min="0.0000001" max="0.1" converter="seconds">
-    <summary>Time in seconds spent updating the rooted account store (one sample per block, normalized by account count)</summary>
-  </histogram>
-
-  <counter name="RootElapsedSeconds" enum="RootPhase" converter="seconds" summary="Total time in seconds spent rooting accounts" />
-
   <!-- extensive program cache metrics.  Useful for development, will be
        cut down with time -->
   <counter name="ProgcacheRooted" summary="Number of program cache entries rooted" />
@@ -892,13 +875,6 @@ metric introduced.
   <gauge name="ProgcacheUsedPartMedianBytes" summary="Median used heap partition size in program cache" />
   <gauge name="ProgcacheUsedPartMeanBytes" summary="Mean used heap partition size in program cache" />
   <counter name="ProgcacheTimeSeconds" converter="seconds" summary="Total time in seconds spent doing program cache tasks" />
-
-  <gauge name="AccdbCacheFreeParts" summary="Number of account database cache heap partitions free (indicates fragmentation)" />
-  <gauge name="AccdbCacheFreeBytes" summary="Account database cache heap utilization (free bytes)" />
-  <gauge name="AccdbCacheSizeBytes" summary="Account database cache heap utilization (total size)" />
-  <gauge name="AccdbCacheFreePartMaxBytes" summary="Largest free heap partition in account database cache" />
-  <gauge name="AccdbCacheUsedPartMedianBytes" summary="Median used heap partition size in account database cache" />
-  <gauge name="AccdbCacheUsedPartMeanBytes" summary="Mean used heap partition size in account database cache" />
 </tile>
 
 <enum name="RepairSentRequestTypes">
@@ -1160,48 +1136,6 @@ metric introduced.
     <gauge name="AccountsIgnored" summary="Number of stale duplicate accounts dropped because a previously inserted account was newer. Resets if snapshot load restarts" />
 </tile>
 
-<tile name="snapwm">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 2=FINISHING, 3=ERROR, 4=SHUTDOWN" />
-    <gauge name="AccountsLoaded" summary="Number of accounts seen during snapshot loading. Includes duplicates. Resets if snapshot load restarts" />
-    <gauge name="AccountsReplaced" summary="Number of previously inserted accounts replaced by a later duplicate. Resets if snapshot load restarts" />
-    <gauge name="AccountsIgnored" summary="Number of stale duplicate accounts dropped because a previously inserted account was newer. Resets if snapshot load restarts" />
-    <gauge name="AccountsActive" summary="Current number of accounts in index. Resets if snapshot load restarts" />
-</tile>
-
-<tile name="snapwr">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 4=SHUTDOWN" />
-    <gauge name="FileCapacityBytes" summary="Account database file capacity in bytes" />
-    <gauge name="FileUsedBytes" summary="Current number of bytes used in the account database file" />
-</tile>
-
-<tile name="snapwh">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 4=SHUTDOWN" />
-</tile>
-
-<tile name="snapla">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 2=FINISHING, 3=ERROR, 4=SHUTDOWN" />
-    <gauge name="FullAccountsHashed" summary="Number of accounts hashed for the full snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-    <gauge name="IncrementalAccountsHashed" summary="Number of accounts hashed for the incremental snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-</tile>
-
-<tile name="snapls">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 2=FINISHING, 3=ERROR, 4=SHUTDOWN" />
-    <gauge name="FullAccountsHashed" summary="Number of accounts hashed for the full snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-    <gauge name="IncrementalAccountsHashed" summary="Number of accounts hashed for the incremental snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-</tile>
-
-<tile name="snaplh">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 2=FINISHING, 3=ERROR, 4=SHUTDOWN" />
-    <gauge name="FullAccountsHashed" summary="Number of accounts hashed for the full snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-    <gauge name="IncrementalAccountsHashed" summary="Number of accounts hashed for the incremental snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-</tile>
-
-<tile name="snaplv">
-    <gauge name="State" summary="State of the tile. 0=IDLE, 1=PROCESSING, 2=FINISHING, 3=ERROR, 4=SHUTDOWN" />
-    <gauge name="FullDuplicateAccountsHashed" summary="Number of duplicate accounts hashed for the full snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-    <gauge name="IncrementalDuplicateAccountsHashed" summary="Number of duplicate accounts hashed for the incremental snapshot during snapshot loading. Might decrease if snapshot load is aborted and restarted" />
-</tile>
-
 <tile name="metric">
     <gauge name="BootTimestampNanos" summary="Timestamp when validator was started (nanoseconds since epoch)" />
 
@@ -1251,21 +1185,10 @@ metric introduced.
     <int value="4" name="Interpreter" label="VM interpreter execution" />
 </enum>
 
-<enum name="AccountChange">
-    <int value="0" name="UnchangedNonexist" label="Account did not exist before and still does not" />
-    <int value="1" name="Created" label="Account created" />
-    <int value="2" name="Delete" label="Account deleted" />
-    <int value="3" name="Modify" label="Account modified" />
-    <int value="4" name="Unchanged" label="Account unchanged" />
-</enum>
-
 <tile name="execrp">
-    <counter name="AccdbCreated" summary="Number of account database records created" />
-
     <counter name="TxnRegime" converter="nanoseconds" enum="TxnRegime" summary="Mutually exclusive and exhaustive duration of time spent in transaction execution regimes" />
     <counter name="VmRegime" converter="nanoseconds" enum="VmRegime" summary="Mutually exclusive and exhaustive duration of time spent in virtual machine execution regimes" />
 
-    <counter name="TxnAccountChanges" enum="AccountChange" summary="Transaction account change event counters" />
     <counter name="ComputeUnitsTotal" summary="Estimated number of compute units executed since tile start" />
 
   <!-- extensive program cache metrics.  Useful for development, will be

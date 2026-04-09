@@ -176,7 +176,7 @@ struct __attribute__((packed)) fd_accdb_acc {
      struct into a single 64 byte cache line.  This is a performance win
      of 2-3%. */
   ulong  offset_fork;
-  uint   size;
+  uint   executable_size;
 };
 
 typedef struct fd_accdb_acc fd_accdb_acc_t;
@@ -184,6 +184,19 @@ typedef struct fd_accdb_acc fd_accdb_acc_t;
 #define FD_ACCDB_OFF_BITS  48UL
 #define FD_ACCDB_OFF_MASK  ((1UL<<FD_ACCDB_OFF_BITS)-1UL)       /* 0x0000_FFFF_FFFF_FFFF */
 #define FD_ACCDB_OFF_INVAL FD_ACCDB_OFF_MASK                    /* sentinel: offset bits all-ones */
+
+/* The `size` field in fd_accdb_disk_meta_t and fd_accdb_acc_t packs the
+   account's executable flag into bit 31.  The lower 31 bits hold the
+   data length in bytes (max ~2 GB, well above FD_RUNTIME_ACC_SZ_MAX of
+   10 MiB).  The packed representation is stored both on disk and in the
+   in-memory index so that compaction's copy_file_range preserves the
+   bit without rewriting record headers. */
+
+#define FD_ACCDB_SIZE_EXEC_BIT       (1U<<31)
+#define FD_ACCDB_SIZE_MASK           ((1U<<31)-1U)
+#define FD_ACCDB_SIZE_PACK(sz,exec)  ((uint)(sz) | ((exec) ? FD_ACCDB_SIZE_EXEC_BIT : 0U))
+#define FD_ACCDB_SIZE_DATA(packed)   ((packed) & FD_ACCDB_SIZE_MASK)
+#define FD_ACCDB_SIZE_EXEC(packed)   (!!((packed) & FD_ACCDB_SIZE_EXEC_BIT))
 
 static inline ulong
 fd_accdb_acc_offset( fd_accdb_acc_t const * acc ) {
@@ -253,35 +266,6 @@ struct fd_accdb_cache_line {
 };
 
 typedef struct fd_accdb_cache_line fd_accdb_cache_line_t;
-
-static inline ulong
-fd_xxh3_mul128_fold64( ulong lhs, ulong rhs ) {
-  uint128 product = (uint128)lhs * (uint128)rhs;
-  return (ulong)product ^ (ulong)( product>>64 );
-}
-
-static inline ulong
-fd_xxh3_mix16b( ulong i0, ulong i1,
-                ulong s0, ulong s1,
-                ulong seed ) {
-  return fd_xxh3_mul128_fold64( i0 ^ (s0 + seed), i1 ^ (s1 - seed) );
-}
-
-FD_FN_PURE static inline ulong
-fd_funk_rec_key_hash1( uchar const key[ 32 ],
-                       ulong       seed ) {
-  ulong k0 = FD_LOAD( ulong, key+ 0 );
-  ulong k1 = FD_LOAD( ulong, key+ 8 );
-  ulong k2 = FD_LOAD( ulong, key+16 );
-  ulong k3 = FD_LOAD( ulong, key+24 );
-  ulong acc = 32 * 0x9E3779B185EBCA87ULL;
-  acc += fd_xxh3_mix16b( k0, k1, 0xbe4ba423396cfeb8UL, 0x1cad21f72c81017cUL, seed );
-  acc += fd_xxh3_mix16b( k2, k3, 0xdb979083e96dd4deUL, 0x1f67b3b7a4a44072UL, seed );
-  acc = acc ^ (acc >> 37);
-  acc *= 0x165667919E3779F9ULL;
-  acc = acc ^ (acc >> 32);
-  return acc;
-}
 
 typedef struct __attribute__((aligned(64))) { ulong val; } accdb_offset_t;
 

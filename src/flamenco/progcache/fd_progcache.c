@@ -1,4 +1,5 @@
 #include "fd_progcache.h"
+#include "fd_progcache_admin.h"
 #include "fd_progcache_clock.h"
 
 #define POOL_NAME       fd_prog_recp
@@ -8,17 +9,17 @@
 #define POOL_IMPL_STYLE 2
 #include "../../util/tmpl/fd_pool_para.c"
 
-#define MAP_NAME              fd_prog_recm
-#define MAP_ELE_T             fd_progcache_rec_t
-#define MAP_KEY_T             fd_funk_xid_key_pair_t
-#define MAP_KEY               pair
-#define MAP_KEY_EQ(k0,k1)     fd_funk_xid_key_pair_eq((k0),(k1))
-#define MAP_KEY_HASH(k0,seed) fd_funk_xid_key_pair_hash((k0),(seed))
-#define MAP_IDX_T             uint
-#define MAP_NEXT              map_next
-#define MAP_MAGIC             (0xf173da2ce77ecdb8UL)
-#define MAP_IMPL_STYLE        2
-#include "../../util/tmpl/fd_map_chain_para.c"
+// #define MAP_NAME              fd_prog_recm
+// #define MAP_ELE_T             fd_progcache_rec_t
+// #define MAP_KEY_T             fd_accdb_fork_id_t
+// #define MAP_KEY               pair
+// #define MAP_KEY_EQ(k0,k1)     ((k0)->val==(k1)->val)
+// #define MAP_KEY_HASH(k0,seed) ((k0)->val^seed)
+// #define MAP_IDX_T             uint
+// #define MAP_NEXT              map_next
+// #define MAP_MAGIC             (0xf173da2ce77ecdb8UL)
+// #define MAP_IMPL_STYLE        2
+// #include "../../util/tmpl/fd_map_chain_para.c"
 
 #define POOL_NAME       fd_prog_txnp
 #define POOL_T          fd_progcache_txn_t
@@ -29,10 +30,10 @@
 
 #define  MAP_NAME              fd_prog_txnm
 #define  MAP_ELE_T             fd_progcache_txn_t
-#define  MAP_KEY_T             fd_xid_t
+#define  MAP_KEY_T             fd_accdb_fork_id_t
 #define  MAP_KEY               xid
-#define  MAP_KEY_EQ(k0,k1)     fd_funk_txn_xid_eq((k0),(k1))
-#define  MAP_KEY_HASH(k0,seed) fd_funk_txn_xid_hash((k0),(seed))
+#define  MAP_KEY_EQ(k0,k1)     ((k0)->val==(k1)->val)
+#define  MAP_KEY_HASH(k0,seed) ((k0)->val^seed)
 #define  MAP_IDX_T             uint
 #define  MAP_NEXT              map_next
 #define  MAP_MAGIC             (0xf173da2ce77ecdb9UL)
@@ -46,7 +47,7 @@ fd_progcache_shmem_align( void ) {
       fd_prog_txnm_align() ),
       fd_prog_txnp_align() ),
       alignof(fd_progcache_txn_t) ),
-      fd_prog_recm_align() ),
+      0 ), // fd_prog_recm_align() ),
       fd_prog_recp_align() ),
       alignof(fd_progcache_rec_t) ),
       fd_alloc_align() ),
@@ -67,8 +68,8 @@ fd_progcache_shmem_footprint( ulong txn_max,
   l = FD_LAYOUT_APPEND( l, fd_prog_txnm_align(), fd_prog_txnm_footprint( txn_chain_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_prog_txnp_align(), fd_prog_txnp_footprint( txn_max ) );
 
-  ulong rec_chain_cnt = fd_prog_recm_chain_cnt_est( rec_max );
-  l = FD_LAYOUT_APPEND( l, fd_prog_recm_align(), fd_prog_recm_footprint( rec_chain_cnt ) );
+  // ulong rec_chain_cnt = fd_prog_recm_chain_cnt_est( rec_max );
+  // l = FD_LAYOUT_APPEND( l, fd_prog_recm_align(), fd_prog_recm_footprint( rec_chain_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_prog_recp_align(), fd_prog_recp_footprint() );
   l = FD_LAYOUT_APPEND( l, alignof(fd_progcache_rec_t), sizeof(fd_progcache_rec_t) * rec_max );
 
@@ -124,8 +125,8 @@ fd_progcache_shmem_new( void * shmem,
   void * txn_map = FD_SCRATCH_ALLOC_APPEND( l, fd_prog_txnm_align(), fd_prog_txnm_footprint( txn_chain_cnt ) );
   void * txn_pool = FD_SCRATCH_ALLOC_APPEND( l, fd_prog_txnp_align(), fd_prog_txnp_footprint( txn_max ) );
 
-  ulong rec_chain_cnt = fd_prog_recm_chain_cnt_est( rec_max );
-  void *               rec_map  = FD_SCRATCH_ALLOC_APPEND( l, fd_prog_recm_align(), fd_prog_recm_footprint( rec_chain_cnt ) );
+  // ulong rec_chain_cnt = fd_prog_recm_chain_cnt_est( rec_max );
+  // void *               rec_map  = FD_SCRATCH_ALLOC_APPEND( l, fd_prog_recm_align(), fd_prog_recm_footprint( rec_chain_cnt ) );
   void *               rec_pool = FD_SCRATCH_ALLOC_APPEND( l, fd_prog_recp_align(), fd_prog_recp_footprint() );
   fd_progcache_rec_t * rec_ele  = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_progcache_rec_t), sizeof(fd_progcache_rec_t) * rec_max );
 
@@ -149,13 +150,13 @@ fd_progcache_shmem_new( void * shmem,
   pc->txn.max = txn_max;
   pc->txn.child_head_idx = UINT_MAX;
   pc->txn.child_tail_idx = UINT_MAX;
-  fd_funk_txn_xid_set_root( pc->txn.last_publish );
+  pc->txn.last_publish.val = USHORT_MAX;
   for( ulong i=0UL; i<txn_max; i++ ) {
     fd_rwlock_new( &txn_ele[ i ].lock );
   }
   fd_prog_txnp_leave( txn_ele );
 
-  pc->rec.map_gaddr = fd_wksp_gaddr_fast( wksp, fd_prog_recm_new( rec_map, rec_chain_cnt, seed ) );
+  // pc->rec.map_gaddr = fd_wksp_gaddr_fast( wksp, fd_prog_recm_new( rec_map, rec_chain_cnt, seed ) );
   void * rec_pool2 = fd_prog_recp_new( rec_pool );
   pc->rec.pool_gaddr = fd_wksp_gaddr_fast( wksp, rec_pool2 );
   fd_prog_recp_t rec_join[1];
@@ -231,10 +232,10 @@ fd_progcache_shmem_join( fd_progcache_join_t *  ljoin,
     FD_LOG_WARNING(( "fd_prog_txnm_join failed" ));
     return NULL;
   }
-  if( FD_UNLIKELY( !fd_prog_recm_join( ljoin->rec.map, fd_wksp_laddr( wksp, shmem->rec.map_gaddr ), fd_wksp_laddr( wksp, shmem->rec.ele_gaddr ), shmem->rec.max ) ) ) {
-    FD_LOG_WARNING(( "fd_prog_recm_join failed" ));
-    return NULL;
-  }
+  // if( FD_UNLIKELY( !fd_prog_recm_join( ljoin->rec.map, fd_wksp_laddr( wksp, shmem->rec.map_gaddr ), fd_wksp_laddr( wksp, shmem->rec.ele_gaddr ), shmem->rec.max ) ) ) {
+    // FD_LOG_WARNING(( "fd_prog_recm_join failed" ));
+    // return NULL;
+  // }
   if( FD_UNLIKELY( !fd_prog_recp_join( ljoin->rec.pool, fd_wksp_laddr( wksp, shmem->rec.pool_gaddr ), fd_wksp_laddr( wksp, shmem->rec.ele_gaddr ), shmem->rec.max ) ) ) {
     FD_LOG_WARNING(( "fd_prog_recp_join failed" ));
     return NULL;
@@ -287,7 +288,7 @@ fd_progcache_shmem_delete( fd_progcache_shmem_t * shmem ) {
     FD_LOG_WARNING(( "shmem must be part of a workspace" ));
     return NULL;
   }
-  void * data_base = fd_progcache_use_malloc ? NULL : wksp;
+  // void * data_base = fd_progcache_use_malloc ? NULL : wksp;
 
   if( FD_UNLIKELY( shmem->magic!=FD_PROGCACHE_SHMEM_MAGIC ) ) {
     FD_LOG_WARNING(( "bad magic" ));
@@ -307,30 +308,30 @@ fd_progcache_shmem_delete( fd_progcache_shmem_t * shmem ) {
 
   fd_alloc_t * alloc = fd_alloc_join( fd_wksp_laddr_fast( wksp, shmem->alloc_gaddr ), fd_tile_idx() );
 
-  void * shmap = fd_wksp_laddr_fast( wksp, shmem->rec.map_gaddr );
-  void * shele = fd_wksp_laddr_fast( wksp, shmem->rec.ele_gaddr );
-  fd_prog_recm_t rec_map[1];
-  if( FD_UNLIKELY( !fd_prog_recm_join( rec_map, shmap, shele, 0UL ) ) ) {
-    FD_LOG_ERR(( "failed to join rec_map (corrupt funk?)" ));
-    return NULL;
-  }
-  ulong chain_cnt = fd_prog_recm_chain_cnt( rec_map );
-  for( ulong chain_idx=0UL; chain_idx<chain_cnt; chain_idx++ ) {
-    for(
-        fd_prog_recm_iter_t iter = fd_prog_recm_iter( rec_map, chain_idx );
-        !fd_prog_recm_iter_done( iter );
-        iter = fd_prog_recm_iter_next( iter )
-    ) {
-      fd_progcache_rec_t * rec = fd_prog_recm_iter_ele( iter );
-      if( rec->data_gaddr ) {
-        fd_progcache_val_free1( rec, fd_wksp_laddr_fast( data_base, rec->data_gaddr ), alloc );
-      }
-      rec->data_gaddr = 0UL;
-      rec->data_max   = 0U;
-    }
-  }
+  // void * shmap = fd_wksp_laddr_fast( wksp, shmem->rec.map_gaddr );
+  // void * shele = fd_wksp_laddr_fast( wksp, shmem->rec.ele_gaddr );
+  // fd_prog_recm_t rec_map[1];
+  // if( FD_UNLIKELY( !fd_prog_recm_join( rec_map, shmap, shele, 0UL ) ) ) {
+  //   FD_LOG_ERR(( "failed to join rec_map (corrupt funk?)" ));
+  //   return NULL;
+  // }
+  // ulong chain_cnt = fd_prog_recm_chain_cnt( rec_map );
+  // for( ulong chain_idx=0UL; chain_idx<chain_cnt; chain_idx++ ) {
+  //   for(
+  //       fd_prog_recm_iter_t iter = fd_prog_recm_iter( rec_map, chain_idx );
+  //       !fd_prog_recm_iter_done( iter );
+  //       iter = fd_prog_recm_iter_next( iter )
+  //   ) {
+  //     fd_progcache_rec_t * rec = fd_prog_recm_iter_ele( iter );
+  //     if( rec->data_gaddr ) {
+  //       fd_progcache_val_free1( rec, fd_wksp_laddr_fast( data_base, rec->data_gaddr ), alloc );
+  //     }
+  //     rec->data_gaddr = 0UL;
+  //     rec->data_max   = 0U;
+  //   }
+  // }
 
-  fd_prog_recm_leave( rec_map );
+  // fd_prog_recm_leave( rec_map );
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( shmem->magic ) = 0UL;

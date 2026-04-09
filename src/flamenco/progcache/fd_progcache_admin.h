@@ -18,6 +18,9 @@ typedef struct fd_progcache_admin_metrics fd_progcache_admin_metrics_t;
 
 extern FD_TL fd_progcache_admin_metrics_t fd_progcache_admin_metrics_g;
 
+struct fd_progcache_fork_id { ushort val; };
+typedef struct fd_progcache_fork_id fd_progcache_fork_id_t;
+
 FD_PROTOTYPES_BEGIN
 
 /* Constructors *******************************************************/
@@ -38,10 +41,9 @@ fd_progcache_est_rec_max( ulong wksp_footprint,
    It is assumed that less than txn_max non-root transactions exist when
    this is called. */
 
-void
-fd_progcache_attach_child( fd_progcache_join_t * cache,
-                           fd_xid_t const *      xid_parent,
-                           fd_xid_t const *      xid_new );
+fd_progcache_fork_id_t
+fd_progcache_attach_child( fd_progcache_join_t *  cache,
+                           fd_progcache_fork_id_t parent_fork_id );
 
 /* fd_progcache_advance_root advances the fork graph root to the
    given xid.  (In funk terminology, this is the "last publish")
@@ -49,15 +51,15 @@ fd_progcache_attach_child( fd_progcache_join_t * cache,
    Assumes that the xid's parent is the fork graph root. */
 
 void
-fd_progcache_advance_root( fd_progcache_join_t * cache,
-                           fd_xid_t const *      xid );
+fd_progcache_advance_root( fd_progcache_join_t *  cache,
+                           fd_progcache_fork_id_t fork_id );
 
 /* fd_progcache_cancel removes a fork graph node by XID and its
    children (recursively). */
 
 void
-fd_progcache_cancel( fd_progcache_join_t * cache,
-                     fd_xid_t const *      xid );
+fd_progcache_cancel( fd_progcache_join_t *  cache,
+                     fd_progcache_fork_id_t fork_id );
 
 /* Reset operations ***************************************************/
 

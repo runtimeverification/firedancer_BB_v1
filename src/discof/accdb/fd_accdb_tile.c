@@ -27,14 +27,8 @@ scratch_align( void ) {
 FD_FN_PURE static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t )                        );
-  l = FD_LAYOUT_APPEND( l, fd_accdb_shmem_align(),         fd_accdb_shmem_footprint( tile->accdb.max_accounts,
-                                                                                     tile->accdb.max_unrooted_slots,
-                                                                                     tile->accdb.max_txn_per_slot,
-                                                                                     tile->accdb.partition_cnt,
-                                                                                     tile->accdb.cache_footprint,
-                                                                                     tile->accdb.joiner_cnt )   );
-  l = FD_LAYOUT_APPEND( l, fd_accdb_align(),               fd_accdb_footprint( tile->accdb.max_unrooted_slots ) );
+  l = FD_LAYOUT_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t )                    );
+  l = FD_LAYOUT_APPEND( l, fd_accdb_align(),               fd_accdb_footprint( tile->accdb.max_live_slots ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -73,9 +67,10 @@ privileged_init( fd_topo_t *      topo,
   fd_accdb_tile_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t ) );
   FD_TEST( fd_rng_secure( &ctx->seed, 8U ) );
 
-  ctx->fd = open( tile->accdb.path, O_RDWR|O_TRUNC|O_CREAT|O_CLOEXEC, 0644 );
+  // TODO: Passed to us by parent process
+  ctx->fd = open( "/data/fd1/accounts.db", O_RDWR|O_CLOEXEC, 0644 );
   if( FD_UNLIKELY( ctx->fd<0 ) ) {
-    FD_LOG_ERR(( "failed to open accounts database file %s (%d-%s)", tile->accdb.path, errno, fd_io_strerror( errno ) ));
+    FD_LOG_ERR(( "failed to open accounts database file %s (%d-%s)", "/data/fd1/accounts.db", errno, fd_io_strerror( errno ) ));
   }
 }
 
@@ -86,29 +81,12 @@ unprivileged_init( fd_topo_t *      topo,
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_accdb_tile_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t ) );
+  void * _accdb             = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),               fd_accdb_footprint( tile->accdb.max_live_slots ) );
 
-  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new(
-          FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_shmem_align(),
-                                      fd_accdb_shmem_footprint( tile->accdb.max_accounts,
-                                                                tile->accdb.max_unrooted_slots,
-                                                                tile->accdb.max_txn_per_slot,
-                                                                tile->accdb.partition_cnt,
-                                                                tile->accdb.cache_footprint,
-                                                                tile->accdb.joiner_cnt ) ),
-          tile->accdb.max_accounts,
-          tile->accdb.max_unrooted_slots,
-          tile->accdb.max_txn_per_slot,
-          tile->accdb.partition_cnt,
-          tile->accdb.partition_sz,
-          tile->accdb.cache_footprint,
-          ctx->seed,
-          tile->accdb.joiner_cnt ) );
-  FD_TEST( shmem );
-
-  void * accdb_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),
-                                                  fd_accdb_footprint( tile->accdb.max_unrooted_slots ) );
-  ctx->accdb = fd_accdb_join( fd_accdb_new( accdb_mem, shmem, ctx->fd ) );
+  void * _accdb_shmem = fd_topo_obj_laddr( topo, tile->accdb.accdb_obj_id );
+  fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( _accdb_shmem );
+  FD_TEST( accdb_shmem );
+  ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, ctx->fd ) );
   FD_TEST( ctx->accdb );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, 1UL );

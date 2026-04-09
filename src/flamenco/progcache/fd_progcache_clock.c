@@ -6,7 +6,8 @@
 void
 fd_prog_clock_init( atomic_ulong * cbits,
                     ulong          rec_max ) {
-  fd_memset( cbits, 0, fd_prog_cbits_footprint( rec_max ) );
+  (void)cbits; (void)rec_max;
+  // fd_memset( cbits, 0, fd_prog_cbits_footprint( rec_max ) );
 }
 
 void

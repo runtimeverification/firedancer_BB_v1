@@ -430,8 +430,8 @@ acc_unlink( fd_accdb_t * accdb,
   fd_accdb_acc_t * acc = &accdb->acc_pool[ acc_idx ];
 
   if( FD_LIKELY( fd_accdb_acc_offset(acc)!=FD_ACCDB_OFF_INVAL ) ) {
-    fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset(acc), (ulong)acc->size+sizeof(fd_accdb_disk_meta_t) );
-    FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, (ulong)acc->size+sizeof(fd_accdb_disk_meta_t) );
+    fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset(acc), (ulong)FD_ACCDB_SIZE_DATA(acc->executable_size)+sizeof(fd_accdb_disk_meta_t) );
+    FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, (ulong)FD_ACCDB_SIZE_DATA(acc->executable_size)+sizeof(fd_accdb_disk_meta_t) );
   }
   FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->accounts_total, 1UL );
 
@@ -473,7 +473,7 @@ acc_unlink( fd_accdb_t * accdb,
          between our read of cache_idx and the CAS). */
       if( FD_LIKELY( stale->key.generation==acc->key.generation &&
                      !memcmp( stale->key.pubkey, acc->key.pubkey, 32UL ) ) ) {
-        ulong sc = fd_accdb_cache_class( acc->size );
+        ulong sc = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( acc->executable_size ) );
         stale->key.generation = UINT_MAX;
         stale->persisted = 1;
         stale->acc_idx   = UINT_MAX;
@@ -610,6 +610,7 @@ background_advance_root( fd_accdb_t *       accdb,
      advances the root by exactly one slot (the immediate child of the
      current root).  Skipping levels is not supported. */
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  FD_LOG_WARNING(( "Advancing root from %hu to %hu", accdb->shmem->root_fork_id.val, fork_id.val ));
   FD_TEST( fork->shmem->parent_id.val==accdb->shmem->root_fork_id.val );
   FD_TEST( fork->shmem->parent_id.val!=USHORT_MAX );
 
@@ -729,6 +730,7 @@ void
 fd_accdb_advance_root( fd_accdb_t *       accdb,
                        fd_accdb_fork_id_t fork_id ) {
   wait_cmd( accdb );
+  FD_LOG_WARNING(( "Submitted advance_root for fork_id %hu, current %hu", fork_id.val, accdb->shmem->root_fork_id.val ));
   submit_cmd( accdb, FD_ACCDB_CMD_ADVANCE_ROOT, fork_id.val );
 }
 
@@ -898,14 +900,14 @@ change_partition( fd_accdb_t *     accdb,
   }
 
   if( FD_UNLIKELY( new_partition_idx>=accdb->shmem->partition_max ) ) {
-    FD_LOG_NOTICE(( "growing accounts database from %lu MiB to %lu MiB", accdb->shmem->partition_max*accdb->shmem->partition_sz/(1UL<<20UL), (new_partition_idx+1UL)*accdb->shmem->partition_sz/(1UL<<20UL) ));
+    FD_LOG_NOTICE(( "growing accounts database from %lu GiB to %lu GiB", accdb->shmem->partition_max*accdb->shmem->partition_sz/(1UL<<30UL), (new_partition_idx+1UL)*accdb->shmem->partition_sz/(1UL<<30UL) ));
 
     int result = fallocate( accdb->fd, 0, (long)(new_partition_idx*accdb->shmem->partition_sz), (long)accdb->shmem->partition_sz );
     if( FD_UNLIKELY( -1==result ) ) {
       if( FD_LIKELY( errno==ENOSPC ) ) FD_LOG_ERR(( "fallocate() failed (%d-%s). The accounts database filled "
-                                                    "the disk it is on, trying to grow from %lu MiB to %lu MiB. Please "
+                                                    "the disk it is on, trying to grow from %lu GiB to %lu GiB. Please "
                                                     "free up disk space and restart the validator.",
-                                                    errno, fd_io_strerror( errno ), accdb->shmem->partition_max*accdb->shmem->partition_sz/(1UL<<20UL), (new_partition_idx+1UL)*accdb->shmem->partition_sz/(1UL<<20UL) ));
+                                                    errno, fd_io_strerror( errno ), accdb->shmem->partition_max*accdb->shmem->partition_sz/(1UL<<30UL), (new_partition_idx+1UL)*accdb->shmem->partition_sz/(1UL<<30UL) ));
       else FD_LOG_ERR(( "fallocate() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
     }
 
@@ -1044,7 +1046,7 @@ background_compact( fd_accdb_t * accdb,
   /* Walk the hash chain to find a live index entry whose on-disk
      offset matches the record we are compacting. */
   fd_accdb_acc_t * acc = NULL;
-  uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ fd_funk_rec_key_hash1( meta->pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) ] );
+  uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ fd_accdb_hash( meta->pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) ] );
   while( acc_idx!=UINT_MAX ) {
     fd_accdb_acc_t * candidate = &accdb->acc_pool[ acc_idx ];
     uint next_idx = FD_VOLATILE_CONST( candidate->map.next );
@@ -1148,13 +1150,18 @@ background_compact( fd_accdb_t * accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
-void
-fd_accdb_acquire( fd_accdb_t *          accdb,
-                  fd_accdb_fork_id_t    fork_id,
-                  ulong                 pubkeys_cnt,
-                  uchar const * const * pubkeys,
-                  int *                 writable,
-                  fd_accdb_entry_t *    out_entries ) {
+#define RESERVATION_TYPE_SIMPLE            (0)
+#define RESERVATION_TYPE_MAYBE_PROGRAMDATA (1) 
+#define RESERVATION_TYPE_PROGRAMDATA       (2)
+
+static void
+fd_accdb_acquire_inner( fd_accdb_t *          accdb,
+                        fd_accdb_fork_id_t    fork_id,
+                        int                   reservation_type,
+                        ulong                 pubkeys_cnt,
+                        uchar const * const * pubkeys,
+                        int *                 writable,
+                        fd_accdb_entry_t *    out_entries ) {
   FD_TEST( pubkeys_cnt<=5UL*(2UL+MAX_TX_ACCOUNT_LOCKS) );
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
@@ -1191,7 +1198,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
      fd_accdb_release before the head-pointer store.  Multiple
      concurrent releases serialize on the CAS of the chain head. */
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    acc_map_idxs[ i ] = fd_funk_rec_key_hash1( pubkeys[ i ], accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+    acc_map_idxs[ i ] = fd_accdb_hash( pubkeys[ i ], accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
     uint acc = FD_VOLATILE_CONST( accdb->acc_map[ acc_map_idxs[ i ] ] );
     while( acc!=UINT_MAX ) {
       fd_accdb_acc_t const * candidate_acc = &accdb->acc_pool[ acc ];
@@ -1234,8 +1241,8 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
     if( FD_UNLIKELY( !accs[ i ] && !writable[ i ] ) ) continue;
 
     if( FD_LIKELY( accs[ i ] ) ) {
-      if( FD_UNLIKELY( accdb->shmem->cache_class_used[ fd_accdb_cache_class( accs[ i ]->size ) ].val!=ULONG_MAX ) ) {
-        requested_buckets[ fd_accdb_cache_class( accs[ i ]->size ) ]++;
+      if( FD_UNLIKELY( accdb->shmem->cache_class_used[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) ) ].val!=ULONG_MAX ) ) {
+        requested_buckets[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) ) ]++;
       }
     }
     if( FD_UNLIKELY( writable[ i ] ) ) {
@@ -1245,7 +1252,18 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
         }
       }
     }
-  }
+
+    if( FD_LIKELY( maybe_implied_program_data ) ) {
+      /* Any account could also have an implied reference to a
+         programdata account, which we don't know yet ... so we need to
+         reserve worst case space if they all went to the same size
+         class. */
+      for( ulong j=0UL; j<FD_ACCDB_CACHE_CLASS_CNT; j++ ) {
+        if( FD_UNLIKELY( accdb->shmem->cache_class_used[ j ].val!=ULONG_MAX ) ) {
+          requested_buckets[ j ]++;
+        }
+      }
+    }
 
   /* TODO: This over-reserves cache slots for writable accounts that
      already exist.  For each such account we reserve one line in the
@@ -1326,7 +1344,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
     if( FD_UNLIKELY( writable[ i ] ) ) {
       for( ulong j=0UL; j<FD_ACCDB_CACHE_CLASS_CNT; j++ ) destination_cache_lines[ i ][ j ] = acquire_cache_line( accdb, j, &evicted_dest_acc[ i ][ j ] );
       if( FD_LIKELY( accs[ i ] ) && FD_UNLIKELY( !original_cache_line[ i ] ) ) {
-        ulong size_class = fd_accdb_cache_class( accs[ i ]->size );
+        ulong size_class = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) );
         original_cache_line[ i ] = acquire_cache_line( accdb, size_class, &evicted_orig_acc[ i ] ); /* TODO: Optimize. Sometimes not needed if same generation overwrite? */
         fd_memcpy( original_cache_line[ i ]->key.pubkey, accs[ i ]->key.pubkey, 32UL );
         original_cache_line[ i ]->key.generation = accs[ i ]->key.generation;
@@ -1335,7 +1353,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
       }
     } else {
       if( FD_UNLIKELY( !original_cache_line[ i ] ) ) {
-        ulong size_class = fd_accdb_cache_class( accs[ i ]->size );
+        ulong size_class = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) );
         original_cache_line[ i ] = acquire_cache_line( accdb, size_class, &evicted_orig_acc[ i ] );
         fd_memcpy( original_cache_line[ i ]->key.pubkey, accs[ i ]->key.pubkey, 32UL );
         original_cache_line[ i ]->key.generation = accs[ i ]->key.generation;
@@ -1376,35 +1394,35 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
         if( FD_LIKELY( evicted_dest_acc[ i ][ j ]==UINT_MAX ) ) continue;
 
         fd_accdb_acc_t const * evicted = &accdb->acc_pool[ evicted_dest_acc[ i ][ j ] ];
-        total_write_sz += sizeof(fd_accdb_disk_meta_t) + evicted->size;
+        total_write_sz += sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( evicted->executable_size );
         fd_memcpy( write_metas[ write_meta_cnt ].pubkey, evicted->key.pubkey, 32UL );
-        write_metas[ write_meta_cnt ].size = evicted->size;
+        write_metas[ write_meta_cnt ].size = FD_ACCDB_SIZE_DATA( evicted->executable_size );
         fd_memcpy( write_metas[ write_meta_cnt ].owner, destination_cache_lines[ i ][ j ]->owner, 32UL );
         write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = &write_metas[ write_meta_cnt ], .iov_len = sizeof(fd_accdb_disk_meta_t) };
         write_meta_cnt++;
-        write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = destination_cache_lines[ i ][ j ]+1UL, .iov_len = evicted->size };
+        write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = destination_cache_lines[ i ][ j ]+1UL, .iov_len = FD_ACCDB_SIZE_DATA( evicted->executable_size ) };
       }
       if( FD_UNLIKELY( accs[ i ] && !exists_in_cache[ i ] && evicted_orig_acc[ i ]!=UINT_MAX ) ) {
         fd_accdb_acc_t const * evicted = &accdb->acc_pool[ evicted_orig_acc[ i ] ];
-        total_write_sz += sizeof(fd_accdb_disk_meta_t) + evicted->size;
+        total_write_sz += sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( evicted->executable_size );
         fd_memcpy( write_metas[ write_meta_cnt ].pubkey, evicted->key.pubkey, 32UL );
-        write_metas[ write_meta_cnt ].size = evicted->size;
+        write_metas[ write_meta_cnt ].size = FD_ACCDB_SIZE_DATA( evicted->executable_size );
         fd_memcpy( write_metas[ write_meta_cnt ].owner, original_cache_line[ i ]->owner, 32UL );
         write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = &write_metas[ write_meta_cnt ], .iov_len = sizeof(fd_accdb_disk_meta_t) };
         write_meta_cnt++;
-        write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = original_cache_line[ i ]+1UL, .iov_len = evicted->size };
+        write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = original_cache_line[ i ]+1UL, .iov_len = FD_ACCDB_SIZE_DATA( evicted->executable_size ) };
       }
     } else {
       if( FD_LIKELY( exists_in_cache[ i ] || evicted_orig_acc[ i ]==UINT_MAX ) ) continue;
 
       fd_accdb_acc_t const * evicted = &accdb->acc_pool[ evicted_orig_acc[ i ] ];
-      total_write_sz += sizeof(fd_accdb_disk_meta_t) + evicted->size;
+      total_write_sz += sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( evicted->executable_size );
       fd_memcpy( write_metas[ write_meta_cnt ].pubkey, evicted->key.pubkey, 32UL );
-      write_metas[ write_meta_cnt ].size = evicted->size;
+      write_metas[ write_meta_cnt ].size = FD_ACCDB_SIZE_DATA( evicted->executable_size );
       fd_memcpy( write_metas[ write_meta_cnt ].owner, original_cache_line[ i ]->owner, 32UL );
       write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = &write_metas[ write_meta_cnt ], .iov_len = sizeof(fd_accdb_disk_meta_t) };
       write_meta_cnt++;
-      write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = original_cache_line[ i ]+1UL, .iov_len = evicted->size };
+      write_ops[ write_ops_cnt++ ] = (struct iovec){ .iov_base = original_cache_line[ i ]+1UL, .iov_len = FD_ACCDB_SIZE_DATA( evicted->executable_size ) };
     }
   }
 
@@ -1446,7 +1464,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
         if( FD_LIKELY( evicted_dest_acc[ i ][ j ]==UINT_MAX ) ) continue;
 
         fd_accdb_acc_t * evicted = &accdb->acc_pool[ evicted_dest_acc[ i ][ j ] ];
-        ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)evicted->size;
+        ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)FD_ACCDB_SIZE_DATA( evicted->executable_size );
         if( FD_LIKELY( fd_accdb_acc_offset(evicted)!=FD_ACCDB_OFF_INVAL ) ) {
           fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset(evicted), entry_sz );
           FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, entry_sz );
@@ -1461,7 +1479,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
       }
       if( FD_UNLIKELY( accs[ i ] && !exists_in_cache[ i ] && evicted_orig_acc[ i ]!=UINT_MAX ) ) {
         fd_accdb_acc_t * evicted = &accdb->acc_pool[ evicted_orig_acc[ i ] ];
-        ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)evicted->size;
+        ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)FD_ACCDB_SIZE_DATA( evicted->executable_size );
         if( FD_LIKELY( fd_accdb_acc_offset(evicted)!=FD_ACCDB_OFF_INVAL ) ) {
           fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset(evicted), entry_sz );
           FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, entry_sz );
@@ -1478,7 +1496,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
       if( FD_LIKELY( exists_in_cache[ i ] || evicted_orig_acc[ i ]==UINT_MAX ) ) continue;
 
       fd_accdb_acc_t * evicted = &accdb->acc_pool[ evicted_orig_acc[ i ] ];
-      ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)evicted->size;
+      ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)FD_ACCDB_SIZE_DATA( evicted->executable_size );
       if( FD_LIKELY( fd_accdb_acc_offset(evicted)!=FD_ACCDB_OFF_INVAL ) ) {
         fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset(evicted), entry_sz );
         FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, entry_sz );
@@ -1503,6 +1521,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
       out_entries[ i ].data = NULL;
       out_entries[ i ].data_len = 0UL;
       out_entries[ i ].lamports = 0UL;
+      out_entries[ i ].executable = 0;
       out_entries[ i ].commit = 0;
       out_entries[ i ]._writable = 0;
       out_entries[ i ]._original_size_class = ULONG_MAX;
@@ -1512,7 +1531,8 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
 
     if( FD_LIKELY( !writable[ i ] ) ) out_entries[ i ].data = (uchar *)(original_cache_line[ i ]+1UL);
     else                              out_entries[ i ].data = (uchar *)(destination_cache_lines[ i ][ 7UL ]+1UL);
-    out_entries[ i ].data_len = accs[ i ] ? accs[ i ]->size : 0UL;
+    out_entries[ i ].data_len = accs[ i ] ? FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) : 0UL;
+    out_entries[ i ].executable = accs[ i ] ? FD_ACCDB_SIZE_EXEC( accs[ i ]->executable_size ) : 0;
     out_entries[ i ].lamports = accs[ i ] ? accs[ i ]->lamports : 0UL;
     if( FD_UNLIKELY( !accs[ i ] ) ) memset( out_entries[ i ].owner, 0, 32UL );
     else                            fd_memcpy( out_entries[ i ].owner, original_cache_line[ i ]->owner, 32UL );
@@ -1525,14 +1545,14 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
       out_entries[ i ]._fork_id = fork_id.val;
       out_entries[ i ]._generation = fork->shmem->generation;
       out_entries[ i ]._acc_map_idx = acc_map_idxs[ i ];
-      fd_memcpy( out_entries[ i ]._pubkey, pubkeys[ i ], 32UL );
+      fd_memcpy( out_entries[ i ].pubkey, pubkeys[ i ], 32UL );
     }
 
     if( FD_UNLIKELY( !accs[ i ] ) ) {
       out_entries[ i ]._original_size_class = ULONG_MAX;
       out_entries[ i ]._original_cache_idx = ULONG_MAX;
     } else {
-      out_entries[ i ]._original_size_class = fd_accdb_cache_class( accs[ i ]->size );
+      out_entries[ i ]._original_size_class = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) );
       out_entries[ i ]._original_cache_idx = cache_line_idx( accdb, out_entries[ i ]._original_size_class, original_cache_line[ i ] );
     }
 
@@ -1582,7 +1602,7 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
        dirty 10 MiB evictions). */
     struct iovec * wp = write_ops;
     for( int k=0; k<pending_cnt; k++ ) {
-      ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)pending_accs[ k ]->size;
+      ulong entry_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)FD_ACCDB_SIZE_DATA( pending_accs[ k ]->executable_size );
       ulong entry_off = pending_offs[ k ];
       struct iovec entry_iovs[2] = { wp[0], wp[1] };
       wp += 2;
@@ -1657,8 +1677,8 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
 
     read_offsets[ read_ops_cnt ] = fd_accdb_acc_offset(accs[ i ]) + offsetof(fd_accdb_disk_meta_t, owner);
     read_bases[ read_ops_cnt ]   = original_cache_line[ i ]->owner;
-    read_sizes[ read_ops_cnt ]   = 32UL + accs[ i ]->size;
-    read_ops[ read_ops_cnt++ ]   = (struct iovec){ .iov_base = original_cache_line[ i ]->owner, .iov_len = 32UL + accs[ i ]->size };
+    read_sizes[ read_ops_cnt ]   = 32UL + FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size );
+    read_ops[ read_ops_cnt++ ]   = (struct iovec){ .iov_base = original_cache_line[ i ]->owner, .iov_len = 32UL + FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) };
   }
 
   // STEP 11.
@@ -1720,11 +1740,34 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
     if( FD_UNLIKELY( !accs[ i ] || !writable[ i ] ) ) continue;
 
-    fd_memcpy( destination_cache_lines[ i ][ 7UL ]+1UL, original_cache_line[ i ]+1UL, accs[ i ]->size );
+    fd_memcpy( destination_cache_lines[ i ][ 7UL ]+1UL, original_cache_line[ i ]+1UL, FD_ACCDB_SIZE_DATA( accs[ i ]->executable_size ) );
   }
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
+void
+fd_accdb_acquire_a( fd_accdb_t *             accdb,
+                       fd_accdb_fork_id_t    fork_id,
+                       ulong                 pubkeys_cnt,
+                       uchar const * const * pubkeys,
+                       int *                 writable,
+                       fd_accdb_entry_t *    out_entries ) {
+  (void)accdb; (void)fork_id; (void)pubkeys_cnt; (void)pubkeys; (void)writable; (void)out_entries;
+  FD_LOG_ERR(( "fd_accdb_acquire_a() is not implemented yet" ));
+}
+
+void
+fd_accdb_acquire_b( fd_accdb_t *          accdb,
+                    fd_accdb_fork_id_t    fork_id,
+                    ulong                 reserved_cnt,
+                    ulong                 pubkeys_cnt,
+                    uchar const * const * pubkeys,
+                    int *                 writable,
+                    fd_accdb_entry_t *    out_entries ) {
+  (void)accdb; (void)fork_id; (void)reserved_cnt; (void)pubkeys_cnt; (void)pubkeys; (void)writable; (void)out_entries;
+  FD_LOG_ERR(( "fd_accdb_acquire_b() is not implemented yet" ));
 }
 
 void
@@ -1846,8 +1889,8 @@ fd_accdb_release( fd_accdb_t *       accdb,
       fd_accdb_acc_t * ow_acc = &accdb->acc_pool[ original_acc_idx ];
       old_offset = fd_accdb_acc_xchg_offset( ow_acc, FD_ACCDB_OFF_INVAL );
       if( FD_LIKELY( old_offset!=FD_ACCDB_OFF_INVAL ) ) {
-        fd_accdb_shmem_bytes_freed( accdb->shmem, old_offset, (ulong)ow_acc->size+sizeof(fd_accdb_disk_meta_t) );
-        FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, (ulong)ow_acc->size+sizeof(fd_accdb_disk_meta_t) );
+        fd_accdb_shmem_bytes_freed( accdb->shmem, old_offset, (ulong)FD_ACCDB_SIZE_DATA(ow_acc->executable_size)+sizeof(fd_accdb_disk_meta_t) );
+        FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->metrics->disk_used_bytes, (ulong)FD_ACCDB_SIZE_DATA(ow_acc->executable_size)+sizeof(fd_accdb_disk_meta_t) );
       }
     }
 
@@ -1946,7 +1989,7 @@ fd_accdb_release( fd_accdb_t *       accdb,
       /* The offset was already atomically swapped to FD_ACCDB_OFF_INVAL
          and bytes freed above, so just update the metadata and
          re-publish the cache location. */
-      acc->size     = (uint)entries[ i ].data_len;
+      acc->executable_size     = FD_ACCDB_SIZE_PACK( (uint)entries[ i ].data_len, entries[ i ].executable );
       acc->lamports = entries[ i ].lamports;
 
       fd_memcpy( committed_line->owner, entries[ i ].owner, 32UL );
@@ -1966,9 +2009,9 @@ fd_accdb_release( fd_accdb_t *       accdb,
       fd_accdb_acc_t * acc = acc_pool_acquire( accdb->acc_pool_join, NULL, 1, NULL );
       FD_TEST( acc );
       ulong acc_idx = acc_pool_idx( accdb->acc_pool_join, acc );
-      fd_memcpy( acc->key.pubkey, entries[ i ]._pubkey, 32UL );
+      fd_memcpy( acc->key.pubkey, entries[ i ].pubkey, 32UL );
       acc->lamports       = entries[ i ].lamports;
-      acc->size           = (uint)entries[ i ].data_len;
+      acc->executable_size           = FD_ACCDB_SIZE_PACK( (uint)entries[ i ].data_len, entries[ i ].executable );
       acc->key.generation = entries[ i ]._generation;
       acc->offset_fork    = fd_accdb_acc_pack_offset_fork( FD_ACCDB_OFF_INVAL, entries[ i ]._fork_id );
 
@@ -2070,6 +2113,87 @@ fd_accdb_release( fd_accdb_t *       accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
+fd_accdb_entry_t
+fd_accdb_read_one( fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey ) {
+  fd_accdb_entry_t entry;
+  fd_accdb_acquire( accdb, fork_id, 1UL, &pubkey, (int[]){0}, &entry );
+  return entry;
+}
+
+void
+fd_accdb_unread_one( fd_accdb_t *       accdb,
+                     fd_accdb_entry_t * entry ) {
+  fd_accdb_release( accdb, 1UL, entry );
+}
+
+fd_accdb_entry_t
+fd_accdb_write_one( fd_accdb_t *       accdb,
+                    fd_accdb_fork_id_t fork_id,
+                    uchar const *      pubkey,
+                    int                create,
+                    int                truncate ) {
+  fd_accdb_entry_t entry;
+  fd_accdb_acquire( accdb, fork_id, 1UL, &pubkey, (int[]){1}, &entry );
+  return entry;
+  (void)create; (void)truncate; // TODO: handle these flags
+}
+
+void
+fd_accdb_unwrite_one( fd_accdb_t *       accdb,
+                      fd_accdb_entry_t * entry ) {
+  fd_accdb_release( accdb, 1UL, entry );
+}
+
+int
+fd_accdb_exists( fd_accdb_t *       accdb,
+                 fd_accdb_fork_id_t fork_id,
+                 uchar const *      pubkey ) {
+  uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  ulong hash = fd_accdb_hash( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  while( acc!=UINT_MAX ) {
+    fd_accdb_acc_t const * candidate_acc = &accdb->acc_pool[ acc ];
+    uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
+
+    if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
+      acc = next_acc;
+      continue;
+    }
+
+    break;
+  }
+  
+  if( FD_UNLIKELY( acc==UINT_MAX ) ) return 0;
+  else                               return !!accdb->acc_pool[ acc ].lamports;
+}
+
+ulong
+fd_accdb_lamports( fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey ) {
+ uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  ulong hash = fd_accdb_hash( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  while( acc!=UINT_MAX ) {
+    fd_accdb_acc_t const * candidate_acc = &accdb->acc_pool[ acc ];
+    uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
+
+    if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
+      acc = next_acc;
+      continue;
+    }
+
+    break;
+  }
+  
+  if( FD_UNLIKELY( acc==UINT_MAX ) ) return ULONG_MAX;
+  else                               return accdb->acc_pool[ acc ].lamports;
+}
+
 /* cache_bg_evict pre-evicts cache lines in the background to keep the
    per-class CAS free lists populated ahead of demand.  For each class
    whose free-list depth has dropped below low_water, a bounded CLOCK
@@ -2126,7 +2250,7 @@ background_preevict( fd_accdb_t * accdb,
       line->key.generation = UINT_MAX;
       if( FD_UNLIKELY( !line->persisted && acc_idx!=UINT_MAX ) ) {
         fd_accdb_acc_t * acc = &accdb->acc_pool[ acc_idx ];
-        ulong entry_sz = sizeof(fd_accdb_disk_meta_t)+(ulong)acc->size;
+        ulong entry_sz = sizeof(fd_accdb_disk_meta_t)+(ulong)FD_ACCDB_SIZE_DATA( acc->executable_size );
 
         /* Atomically swap the old offset to FD_ACCDB_OFF_INVAL so that
            a concurrent compaction CAS (old_offset -> dest_offset)
@@ -2143,12 +2267,12 @@ background_preevict( fd_accdb_t * accdb,
 
         fd_accdb_disk_meta_t meta;
         fd_memcpy( meta.pubkey, acc->key.pubkey, 32UL );
-        meta.size = acc->size;
+        meta.size = FD_ACCDB_SIZE_DATA( acc->executable_size );
         fd_memcpy( meta.owner, line->owner, 32UL );
 
         struct iovec iovs[ 2UL ] = {
           { .iov_base = &meta,              .iov_len = sizeof(fd_accdb_disk_meta_t) },
-          { .iov_base = (void *)(line+1UL), .iov_len = acc->size }
+          { .iov_base = (void *)(line+1UL), .iov_len = FD_ACCDB_SIZE_DATA( acc->executable_size ) }
         };
 
         ulong file_off = allocate_next_write( accdb, entry_sz );
@@ -2187,6 +2311,42 @@ background_preevict( fd_accdb_t * accdb,
   }
 }
 
+ulong
+fd_accdb_snapshot_write_one( fd_accdb_t *  accdb,
+                             uchar const * pubkey,
+                             ulong         lamports,
+                             ulong         data_len,
+                             int           executable ) {
+  fd_accdb_acc_t * acc = acc_pool_acquire( accdb->acc_pool_join, NULL, 1, NULL );
+  if( FD_UNLIKELY( !acc ) ) FD_LOG_ERR(( "accounts database ran out of space during snapshot loading, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
+
+  fd_memcpy( acc->key.pubkey, pubkey, 32UL );
+  acc->key.generation = accdb->shmem->generation;
+  acc->lamports = lamports;
+  acc->executable_size = FD_ACCDB_SIZE_PACK( (uint)data_len, executable );
+  acc->cache_idx = FD_ACCDB_ACC_CIDX_INVAL;
+
+  ulong hash = fd_accdb_hash( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+
+  ulong prev_acc = UINT_MAX;
+  ulong next_acc = accdb->acc_map[ hash ];
+  while( next_acc!=UINT_MAX ) {
+    fd_accdb_acc_t const * candidate_acc = &accdb->acc_pool[ next_acc ];
+    if( FD_UNLIKELY( !memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) ) {
+      if( FD_LIKELY( prev_acc==UINT_MAX ) ) accdb->acc_map[ hash ] = candidate_acc->map.next;
+      else                                  accdb->acc_pool[ prev_acc ].map.next = candidate_acc->map.next;
+      break;
+    }
+    prev_acc = next_acc;
+    next_acc = candidate_acc->map.next;
+  }
+
+  acc->map.next = accdb->acc_map[ hash ];
+  acc->offset_fork = allocate_next_write( accdb, sizeof(fd_accdb_disk_meta_t)+data_len );
+  accdb->acc_map[ hash ] = (uint)acc_pool_idx( accdb->acc_pool_join, acc );
+  return acc->offset_fork;
+}
+
 void
 fd_accdb_background( fd_accdb_t * accdb,
                      int *        charge_busy ) {
@@ -2212,7 +2372,7 @@ fd_accdb_background( fd_accdb_t * accdb,
     return;
   }
 
-  background_preevict( accdb, charge_busy );
+  if( 0 ) background_preevict( accdb, charge_busy );
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     background_compact( accdb, k, charge_busy );

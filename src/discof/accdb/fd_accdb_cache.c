@@ -1,6 +1,7 @@
 #include "fd_accdb_cache.h"
 
 #include "../../util/bits/fd_bits.h"
+#include "../../util/log/fd_log.h"
 
 int
 fd_accdb_cache_class_cnt( ulong   cache_footprint,
@@ -48,7 +49,9 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
 
   if( FD_UNLIKELY( cache_footprint<minimum_cost ) ) {
     /* Budget too small to meet minimum requirement.  Return 0 to
-        indicate failure. */
+       indicate failure. */
+    FD_LOG_WARNING(( "cache_footprint must be at least %lu GiB to meet minimum requirements", (minimum_cost+(1UL<<30UL)-1)/(1UL<<30UL) ));
+    FD_LOG_WARNING(( "%lu<%lu", cache_footprint, minimum_cost ));
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) class_cnt[ c ] = 0UL;
     return 0;
   }

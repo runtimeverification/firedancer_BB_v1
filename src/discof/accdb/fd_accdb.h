@@ -2,6 +2,7 @@
 #define HEADER_fd_src_discof_accdb_fd_accdb_h
 
 #include "fd_accdb_shmem.h"
+#include "../../util/bits/fd_bits.h"
 
 /* The accdb is a fork aware database that can be queried to get the
    current state of any accounts as-of a given fork, and update them. */
@@ -16,11 +17,19 @@ struct fd_accdb_fork_id { ushort val; };
 typedef struct fd_accdb_fork_id fd_accdb_fork_id_t;
 
 struct fd_accdb_entry {
+  uchar   pubkey[ 32UL ];
   uchar   owner[ 32UL ];
   ulong   lamports;
-  ulong   data_len;
+  int     executable;
 
+  ulong   data_len;
   uchar * data;
+
+  uchar   prior_owner[ 32UL ];
+  ulong   prior_lamports;
+  int     prior_executable;
+  ulong   prior_data_len;
+  uchar * prior_data;
 
   int     commit;
 
@@ -30,7 +39,6 @@ struct fd_accdb_entry {
   ushort  _fork_id;
   uint    _generation;
   ulong   _acc_map_idx;
-  uchar   _pubkey[ 32UL ];
 
   ulong   _original_size_class;
   ulong   _original_cache_idx;
@@ -43,6 +51,35 @@ struct fd_accdb_entry {
 typedef struct fd_accdb_entry fd_accdb_entry_t;
 
 FD_PROTOTYPES_BEGIN
+
+static inline ulong
+fd_xxh3_mul128_fold64( ulong lhs, ulong rhs ) {
+  uint128 product = (uint128)lhs * (uint128)rhs;
+  return (ulong)product ^ (ulong)( product>>64 );
+}
+
+static inline ulong
+fd_xxh3_mix16b( ulong i0, ulong i1,
+                ulong s0, ulong s1,
+                ulong seed ) {
+  return fd_xxh3_mul128_fold64( i0 ^ (s0 + seed), i1 ^ (s1 - seed) );
+}
+
+FD_FN_PURE static inline ulong
+fd_accdb_hash( uchar const key[ 32 ],
+               ulong       seed ) {
+  ulong k0 = FD_LOAD( ulong, key+ 0 );
+  ulong k1 = FD_LOAD( ulong, key+ 8 );
+  ulong k2 = FD_LOAD( ulong, key+16 );
+  ulong k3 = FD_LOAD( ulong, key+24 );
+  ulong acc = 32 * 0x9E3779B185EBCA87ULL;
+  acc += fd_xxh3_mix16b( k0, k1, 0xbe4ba423396cfeb8UL, 0x1cad21f72c81017cUL, seed );
+  acc += fd_xxh3_mix16b( k2, k3, 0xdb979083e96dd4deUL, 0x1f67b3b7a4a44072UL, seed );
+  acc = acc ^ (acc >> 37);
+  acc *= 0x165667919E3779F9ULL;
+  acc = acc ^ (acc >> 32);
+  return acc;
+}
 
 FD_FN_CONST ulong
 fd_accdb_align( void );
@@ -201,6 +238,23 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   int *                 writable,
                   fd_accdb_entry_t *    out_entries );
 
+void
+fd_accdb_acquire_a( fd_accdb_t *          accdb,
+                       fd_accdb_fork_id_t    fork_id,
+                       ulong                 pubkeys_cnt,
+                       uchar const * const * pubkeys,
+                       int *                 writable,
+                       fd_accdb_entry_t *    out_entries );
+
+void
+fd_accdb_acquire_b( fd_accdb_t *          accdb,
+                    fd_accdb_fork_id_t    fork_id,
+                    ulong                 reserved_cnt,
+                    ulong                 pubkeys_cnt,
+                    uchar const * const * pubkeys,
+                    int *                 writable,
+                    fd_accdb_entry_t *    out_entries );
+
 /* fd_accdb_release releases previously acquired accounts back to the
    cache, and if any of the released writable accounts have their commit
    bit set, the cache will write the changes back to the database.  The
@@ -220,6 +274,44 @@ void
 fd_accdb_release( fd_accdb_t *       accdb,
                   ulong              entries_cnt,
                   fd_accdb_entry_t * entries );
+
+fd_accdb_entry_t
+fd_accdb_read_one( fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey );
+
+fd_accdb_entry_t
+fd_accdb_write_one( fd_accdb_t *       accdb,
+                    fd_accdb_fork_id_t fork_id,
+                    uchar const *      pubkey,
+                    int                create,
+                    int                truncate );
+
+/* TODO: Set commit, and add a version that doesn't? */
+void
+fd_accdb_unwrite_one( fd_accdb_t *       accdb,
+                      fd_accdb_entry_t * entry );
+
+void
+fd_accdb_unread_one( fd_accdb_t *       accdb,
+                     fd_accdb_entry_t * entry );
+
+int
+fd_accdb_exists( fd_accdb_t *       accdb,
+                 fd_accdb_fork_id_t fork_id,
+                 uchar const *      pubkey );
+
+ulong
+fd_accdb_lamports( fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey );
+
+ulong
+fd_accdb_snapshot_write_one( fd_accdb_t *  accdb,
+                             uchar const * pubkey,
+                             ulong         lamports,
+                             ulong         data_len,
+                             int           executable );
 
 /* fd_accdb_background performs one unit of background work.
 

@@ -1,27 +1,25 @@
 #include "../../util/pod/fd_pod_format.h"
-#include "../../disco/fd_txn_p.h"
+#include "../../disco/metrics/fd_metrics.h"
 #include "generated/fd_execrp_tile_seccomp.h"
 
-#include "../../ballet/sha256/fd_sha256.h" /* fd_sha256_hash_32_repeated */
 #include "../../choreo/tower/fd_tower_serdes.h"
 #include "../../discof/fd_accdb_topo.h"
 #include "../../discof/replay/fd_execrp.h"
-#include "../../flamenco/capture/fd_capture_ctx.h"
 #include "../../flamenco/runtime/fd_bank.h"
+#include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/fd_runtime.h"
-#include "../../flamenco/runtime/fd_acc_pool.h"
+#include "../../flamenco/runtime/fd_executor.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
-#include "../../disco/metrics/fd_metrics.h"
 
-/* The exec tile is responsible for executing single transactions. The
+/* The exec tile is responsible for executing single transactions.  The
    tile receives a parsed transaction (fd_txn_p_t) and an identifier to
-   which bank to execute against (index into the bank pool). With this,
-   the exec tile is able to identify the correct bank and accounts db
-   handle (funk_txn) to execute the transaction against.  The exec tile
-   then commits the results of the transaction to the accounts db and
-   makes any necessary updates to the bank. */
+   which bank to execute against (index into the bank pool).  With this,
+   the exec tile is able to identify the correct bank and accounts
+   database fork to execute the transaction against.  The exec tile then
+   commits the results of the transaction to the accounts db and makes
+   any necessary updates to the bank. */
 
 typedef struct link_ctx {
   ulong       idx;
@@ -50,33 +48,27 @@ struct fd_execrp_tile {
   fd_dump_proto_ctx_t * dump_proto_ctx;
   fd_txn_dump_ctx_t *   txn_dump_ctx;
 
-  /* A transaction can be executed as long as there is a valid handle to
-     a funk_txn and a bank. These are queried from fd_banks_t and
-     fd_funk_t. */
-  fd_banks_t *          banks;
-  fd_bank_t *           bank;
-  fd_accdb_user_t       accdb[1];
-  fd_progcache_t        progcache[1];
+  fd_banks_t *    banks;
+  fd_bank_t *     bank;
+  fd_accdb_t *    accdb;
+  fd_txncache_t * txncache;
+  fd_progcache_t  progcache[1];
 
-  fd_txncache_t *       txncache;
+  ulong txn_idx;
+  ulong slot;
+  ulong dispatch_time_comp;
 
-  ulong                 txn_idx;
-  ulong                 slot;
-  ulong                 dispatch_time_comp;
+  fd_log_collector_t log_collector;
 
-  fd_log_collector_t    log_collector;
-
-  fd_acc_pool_t *       acc_pool;
-
-  fd_txn_in_t           txn_in;
-  fd_txn_out_t          txn_out;
+  fd_txn_in_t  txn_in;
+  fd_txn_out_t txn_out;
 
   /* tracing_mem is staging memory to dump instructions/transactions
      into protobuf files.  tracing_mem is staging memory to output vm
      execution traces.
      TODO: This should not be compiled in prod. */
-  uchar                 dumping_mem[ FD_SPAD_FOOTPRINT( 1UL<<28UL ) ] __attribute__((aligned(FD_SPAD_ALIGN)));
-  uchar                 tracing_mem[ FD_MAX_INSTRUCTION_STACK_DEPTH ][ FD_RUNTIME_VM_TRACE_STATIC_FOOTPRINT ] __attribute__((aligned(FD_RUNTIME_VM_TRACE_STATIC_ALIGN)));
+  uchar dumping_mem[ FD_SPAD_FOOTPRINT( 1UL<<28UL ) ] __attribute__((aligned(FD_SPAD_ALIGN)));
+  uchar tracing_mem[ FD_MAX_INSTRUCTION_STACK_DEPTH ][ FD_RUNTIME_VM_TRACE_STATIC_FOOTPRINT ] __attribute__((aligned(FD_RUNTIME_VM_TRACE_STATIC_ALIGN)));
 
   fd_runtime_t runtime[1];
 
@@ -144,12 +136,6 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, VM_REGIME_SETUP_CPI,   runtime->metrics.cpi_setup_cum_ticks  );
   FD_MCNT_SET( EXECRP, VM_REGIME_COMMIT_CPI,  runtime->metrics.cpi_commit_cum_ticks );
   FD_MCNT_SET( EXECRP, VM_REGIME_INTERPRETER, exec_ticks                            );
-
-  fd_accdb_user_t * accdb = ctx->accdb;
-  FD_MCNT_SET( EXECRP, ACCDB_CREATED, accdb->base.created_cnt );
-
-  FD_STATIC_ASSERT( sizeof(runtime->metrics.txn_account_save)/sizeof(ulong)==FD_METRICS_ENUM_ACCOUNT_CHANGE_CNT, enum );
-  FD_MCNT_ENUM_COPY( EXECRP, TXN_ACCOUNT_CHANGES, runtime->metrics.txn_account_save );
 
   FD_MCNT_SET( EXECRP, COMPUTE_UNITS_TOTAL, runtime->metrics.cu_cum );
 }
@@ -222,15 +208,6 @@ returnable_frag( fd_execrp_tile_t *  ctx,
           fd_runtime_commit_txn( ctx->runtime, ctx->bank, &ctx->txn_out );
         } else {
           fd_runtime_cancel_txn( ctx->runtime, &ctx->txn_out );
-        }
-
-        if( FD_UNLIKELY( ctx->accdb->base.ro_active ||
-                         ctx->accdb->base.rw_active ) ) {
-          FD_LOG_HEXDUMP_NOTICE(( "txn", msg->txn->payload, msg->txn->payload_sz ));
-          FD_BASE58_ENCODE_64_BYTES( fd_txn_get_signatures( TXN( msg->txn ), msg->txn->payload )[0], txn_b58 );
-          FD_LOG_CRIT(( "detected account leaks after executing txn=%s (commit=%d ro_active=%lu rw_active=%lu)",
-                        txn_b58, ctx->txn_out.err.is_committable,
-                        ctx->accdb->base.ro_active, ctx->accdb->base.rw_active ));
         }
 
         /* Notify replay. */
@@ -358,8 +335,6 @@ unprivileged_init( fd_topo_t *      topo,
     FD_LOG_ERR(( "Failed to join banks" ));
   }
 
-  fd_accdb_init_from_topo( ctx->accdb, topo, tile, tile->execrp.accdb_max_depth );
-
   fd_progcache_init_from_topo( ctx->progcache, topo, pc_scratch, FD_PROGCACHE_SCRATCH_FOOTPRINT );
 
   void * _txncache_shmem = fd_topo_obj_laddr( topo, tile->execrp.txncache_obj_id );
@@ -369,15 +344,6 @@ unprivileged_init( fd_topo_t *      topo,
   FD_TEST( ctx->txncache );
 
   ctx->txn_in.bundle.is_bundle = 0;
-
-  /********************************************************************/
-  /* Accounts pool                                                     */
-  /********************************************************************/
-
-  ctx->acc_pool = fd_acc_pool_join( fd_topo_obj_laddr( topo, tile->execrp.acc_pool_obj_id ) );
-  if( FD_UNLIKELY( !ctx->acc_pool ) ) {
-    FD_LOG_CRIT(( "Failed to join acc pool" ));
-  }
 
   /********************************************************************/
   /* Capture context                                                 */
@@ -461,7 +427,6 @@ unprivileged_init( fd_topo_t *      topo,
   ctx->runtime->accdb                    = ctx->accdb;
   ctx->runtime->progcache                = ctx->progcache;
   ctx->runtime->status_cache             = ctx->txncache;
-  ctx->runtime->acc_pool                 = ctx->acc_pool;
   memset( &ctx->runtime->log, 0, sizeof(ctx->runtime->log) );
   ctx->runtime->log.log_collector        = &ctx->log_collector;
   ctx->runtime->log.dumping_mem          = ctx->dumping_mem;
