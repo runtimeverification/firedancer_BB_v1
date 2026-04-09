@@ -886,6 +886,9 @@
 | <span class="metrics-name">repair_&#8203;sent_&#8203;pkt_&#8203;types</span><br/>{repair_&#8203;sent_&#8203;request_&#8203;types="<span class="metrics-enum">pong</span>"} | counter | What types of client messages are we sending (Pong) |
 | <span class="metrics-name">repair_&#8203;repaired_&#8203;slots</span> | counter | Until which slots have we fully repaired |
 | <span class="metrics-name">repair_&#8203;current_&#8203;slot</span> | counter | Our view of the current cluster slot, max slot received |
+| <span class="metrics-name">repair_&#8203;last_&#8203;requested_&#8203;slot</span> | gauge | The last slot we requested a single shred for |
+| <span class="metrics-name">repair_&#8203;last_&#8203;requested_&#8203;orphan</span> | gauge | The last slot we requested an orphan for |
+| <span class="metrics-name">repair_&#8203;inflight_&#8203;requests</span> | gauge | How many requests are currently in the inflight queue, excludes orphans and highest window requests |
 | <span class="metrics-name">repair_&#8203;request_&#8203;peers</span> | counter | How many peers have we requested |
 | <span class="metrics-name">repair_&#8203;sign_&#8203;tile_&#8203;unavail</span> | counter | How many times no sign tiles were available to send request |
 | <span class="metrics-name">repair_&#8203;eager_&#8203;repair_&#8203;aggresses</span> | counter | How many times we pass eager repair threshold |
@@ -1096,12 +1099,12 @@
 | <span class="metrics-name">tower_&#8203;ignored_&#8203;slot</span> | gauge | Most recent ignored replay_slot_completed frag |
 | <span class="metrics-name">tower_&#8203;eqvoc_&#8203;cnt</span> | counter | Number of replay_slot_completed frags we detect as equivocations |
 | <span class="metrics-name">tower_&#8203;eqvoc_&#8203;slot</span> | gauge | Most recent equivocating replay_slot_completed frag |
-| <span class="metrics-name">tower_&#8203;replay_&#8203;slot</span> | gauge | Replay slot |
-| <span class="metrics-name">tower_&#8203;vote_&#8203;slot</span> | gauge | Most recent vote slot, ULONG_MAX if no vote cast |
-| <span class="metrics-name">tower_&#8203;reset_&#8203;slot</span> | gauge | Reset slot |
-| <span class="metrics-name">tower_&#8203;root_&#8203;slot</span> | gauge | Root slot |
-| <span class="metrics-name">tower_&#8203;init_&#8203;slot</span> | gauge | Init slot |
-| <span class="metrics-name">tower_&#8203;not_&#8203;ready</span> | counter | Frag arrived before tower was initialized |
+| <span class="metrics-name">tower_&#8203;replay_&#8203;slot</span> | gauge | The most recently replayed slot, ULONG_MAX if nothing replayed yet. Not monotonically increasing. |
+| <span class="metrics-name">tower_&#8203;vote_&#8203;slot</span> | gauge | The highest voted slot in the local tower, ULONG_MAX if haven't voted. Monotonically increasing. |
+| <span class="metrics-name">tower_&#8203;reset_&#8203;slot</span> | gauge | The most recent reset slot, ULONG_MAX if no reset yet. Not monotonically increasing. |
+| <span class="metrics-name">tower_&#8203;root_&#8203;slot</span> | gauge | The highest rooted slot, ULONG_MAX if no root yet. Monotonically increasing. |
+| <span class="metrics-name">tower_&#8203;init_&#8203;slot</span> | gauge | Init slot. Either the snapshot or genesis slot. Set once and does not change. |
+| <span class="metrics-name">tower_&#8203;not_&#8203;ready</span> | counter | Frag was dropped because it arrived before tower tile was initialized |
 | <span class="metrics-name">tower_&#8203;txn_&#8203;bad_&#8203;deser</span> | counter | Vote txn failed to deserialize |
 | <span class="metrics-name">tower_&#8203;txn_&#8203;bad_&#8203;tower</span> | counter | Vote txn deserialized but tower was invalid |
 | <span class="metrics-name">tower_&#8203;txn_&#8203;not_&#8203;tower_&#8203;sync</span> | counter | Vote txn was not a TowerSync instruction |
